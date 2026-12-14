@@ -210,7 +210,9 @@ def runtime(tmp_path, monkeypatch):
     sf = FakeSoundFile()
     torch = types.ModuleType("torch")
     torch.float16, torch.float32 = "fp16", "fp32"
-    torch.cuda = types.SimpleNamespace(is_available=lambda: True, get_device_capability=lambda device: (12, 0))
+    torch.cuda = types.SimpleNamespace(is_available=lambda: True, get_device_capability=lambda device: (12, 0),
+        memory_reserved=lambda device: 0, memory_allocated=lambda device: 0,
+        device=lambda device: DeviceContext(), empty_cache=lambda: None)
     torch.version = types.SimpleNamespace(cuda="12.8")
     torch.inference_mode = nullcontext
     torch.device = lambda value: DeviceContext()
@@ -368,6 +370,7 @@ def test_custom_hub_model_honors_transformers_offline_flag(runtime, monkeypatch)
 
 
 def accelerated_engine(runtime, monkeypatch, apply):
+    monkeypatch.setattr("flashinfer_backend.share_fused_weights", lambda *args, **kwargs: 0)
     flash = types.ModuleType("flashinfer")
     flash.norm = types.SimpleNamespace(_USE_CUDA_NORM=True)
     monkeypatch.setitem(sys.modules, "flashinfer", flash)
@@ -377,6 +380,521 @@ def accelerated_engine(runtime, monkeypatch, apply):
     monkeypatch.setenv("FLASHINFER_CUDA_ARCH_LIST", "12.0a")
     monkeypatch.setenv("FLASHINFER_USE_CUDA_NORM", "1")
     return OmniVoiceEngine(**{**runtime.settings, "device": "cuda:0", "acceleration": "flashinfer"})
+
+
+@pytest.fixture
+def unused_worker_codec(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+
+    class SemanticDecoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = torch.nn.Linear(3, 4, dtype=torch.float32)
+            self.register_buffer("scale", torch.tensor([0.25], dtype=torch.float64))
+
+    class Codec(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(model_type="higgs_audio_v2_tokenizer")
+            self.acoustic_encoder = torch.nn.Linear(3, 3, dtype=torch.float16)
+            self.acoustic_decoder = torch.nn.Linear(3, 3, dtype=torch.float32)
+            self.decoder_semantic = SemanticDecoder()
+            self.fc1 = torch.nn.Linear(3, 2, dtype=torch.float32)
+            self.fc2 = torch.nn.Linear(3, 3, dtype=torch.float32)
+            self.register_buffer("active_buffer", torch.tensor([0.5], dtype=torch.float64))
+
+    native = types.ModuleType("transformers.models.higgs_audio_v2_tokenizer.modeling_higgs_audio_v2_tokenizer")
+    native.HiggsAudioV2TokenizerModel, native.SemanticDecoder = Codec, SemanticDecoder
+    monkeypatch.setitem(sys.modules, native.__name__, native)
+    monkeypatch.setattr(engine_module.metadata, "version", lambda name: "5.14.1")
+    codec = Codec().eval()
+    calls = []
+    for name, module in codec.named_children():
+        original = module.to
+
+        def move(*args, _name=name, _original=original, **kwargs):
+            calls.append((_name, args, kwargs))
+            return _original(*args, **kwargs)
+
+        module.to = move
+    engine = OmniVoiceEngine(model_id="test", model_revision="pinned", cache_dir=tmp_path,
+                            voices_dir=tmp_path, device="cuda:0", profile_writer=False,
+                            auto_download_models=False)
+    engine._model = types.SimpleNamespace(audio_tokenizer=codec)
+    engine._torch = torch
+    return types.SimpleNamespace(engine=engine, codec=codec, torch=torch, calls=calls)
+
+
+def test_worker_codec_offload_moves_only_unused_modules_without_dtype_or_value_changes(unused_worker_codec):
+    probe = unused_worker_codec
+    before = {name: (tensor.detach().clone(), tensor.dtype, id(tensor))
+              for name, tensor in (*probe.codec.named_parameters(), *probe.codec.named_buffers())}
+
+    assert probe.engine._offload_unused_worker_codec() == 0  # CPU-only unit fixture.
+    assert probe.calls == [("decoder_semantic", ("cpu",), {}), ("fc1", ("cpu",), {})]
+    for name, tensor in (*probe.codec.named_parameters(), *probe.codec.named_buffers()):
+        value, dtype, identity = before[name]
+        assert probe.torch.equal(tensor, value) and tensor.dtype == dtype
+        assert id(tensor) == identity and tensor.device.type == "cpu"
+    assert not probe.engine.admin_idle_cpu_offload
+
+
+@pytest.mark.parametrize("unsupported", ["version", "model_type", "subclass", "module", "training"])
+def test_worker_codec_offload_rejects_unvalidated_runtime_before_any_move(unused_worker_codec, monkeypatch, unsupported):
+    probe = unused_worker_codec
+    if unsupported == "version":
+        monkeypatch.setattr(engine_module.metadata, "version", lambda name: "5.14.2")
+    elif unsupported == "model_type":
+        probe.codec.config.model_type = "another_codec"
+    elif unsupported == "subclass":
+        class CustomCodec(type(probe.codec)):
+            pass
+        probe.codec.__class__ = CustomCodec
+    elif unsupported == "module":
+        probe.codec.decoder_semantic = probe.torch.nn.Linear(3, 4)
+    else:
+        probe.codec.train()
+    with pytest.raises(RuntimeError, match="pinned Transformers 5.14.1 Higgs codec"):
+        probe.engine._offload_unused_worker_codec()
+    assert probe.calls == []
+
+
+@pytest.mark.parametrize("profile_writer,device", [(True, "cuda:0"), (False, "cpu"), (True, "cpu")])
+def test_admin_and_cpu_engines_skip_unused_codec_offload_before_runtime_access(tmp_path, monkeypatch, profile_writer, device):
+    engine = OmniVoiceEngine(model_id="test", model_revision="pinned", cache_dir=tmp_path,
+                            voices_dir=tmp_path, device=device, profile_writer=profile_writer,
+                            auto_download_models=False)
+    monkeypatch.setattr(engine_module.metadata, "version", lambda name: pytest.fail("Untouched engine inspected codec runtime"))
+    assert engine._model is None and engine._offload_unused_worker_codec() == 0
+
+
+def test_worker_unused_codec_offload_precedes_profiles_and_kernel_warmup(runtime, monkeypatch):
+    worker = OmniVoiceEngine(**{**runtime.settings, "device": "cuda:0"}, profile_writer=False)
+    calls = []
+
+    def offload():
+        assert worker._model is not None and worker.sample_rate == 0
+        assert worker._prompts == {} and not worker._model.calls
+        calls.append(worker._model)
+
+    monkeypatch.setattr(worker, "_offload_unused_worker_codec", offload)
+    worker.load()
+    worker.load()
+    assert calls == [worker._model] and worker._ready
+
+
+def test_pinned_higgs_unused_modules_are_never_read_after_construction():
+    wheel_path = Path(__file__).resolve().parents[1] / "offline/wheels/transformers-5.14.1-py3-none-any.whl"
+    with zipfile.ZipFile(wheel_path) as wheel:
+        tree = ast.parse(wheel.read("transformers/models/higgs_audio_v2_tokenizer/modeling_higgs_audio_v2_tokenizer.py"))
+    codec = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "HiggsAudioV2TokenizerModel")
+    accesses = [(method.name, node.attr, type(node.ctx).__name__)
+                for method in codec.body if isinstance(method, ast.FunctionDef)
+                for node in ast.walk(method)
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id == "self" and node.attr in {"decoder_semantic", "fc1"}]
+    assert sorted(accesses) == [("__init__", "decoder_semantic", "Store"), ("__init__", "fc1", "Store")]
+
+
+@pytest.mark.parametrize("unused_mib,expected", [(511, 0), (512, 1), (2048, 1)])
+def test_completed_cuda_work_releases_only_large_unused_cache(runtime, unused_mib, expected):
+    engine = runtime.engine
+    engine.device = "cuda:0"
+    events = []
+
+    def reserved(device):
+        assert device == "cuda:0" and engine._lock._is_owned()
+        assert runtime.model.calls  # Cleanup follows actual generation.
+        return (1024 + unused_mib) * 2**20
+
+    engine._torch.cuda.memory_reserved = reserved
+    engine._torch.cuda.memory_allocated = lambda device: 1024 * 2**20
+    engine._torch.cuda.empty_cache = lambda: events.append("trim")
+    result = engine.execute("speech", {"text": "Salom.", "voice": "female_1"})
+    assert result[:4] == b"RIFF" and len(events) == expected
+    assert runtime.model.calls[-1]["generation_config"].num_step == 32
+
+
+def test_failed_cuda_work_preserves_original_error_without_extra_cuda_calls(runtime):
+    engine = runtime.engine
+    engine.device = "cuda:0"
+    engine._torch.cuda.memory_reserved = lambda device: pytest.fail("CUDA cleanup after failure")
+    with pytest.raises(RuntimeError, match="OmniVoice inference failed"):
+        engine.execute("speech", {"text": "fail", "voice": "female_1"})
+
+
+def test_cpu_operations_never_touch_cuda_allocator(runtime):
+    runtime.engine._torch.cuda.memory_reserved = lambda device: pytest.fail("CPU used CUDA allocator")
+    runtime.engine.execute("speech", {"text": "Salom.", "voice": "female_1"})
+
+
+def parking_runtime(runtime, monkeypatch):
+    engine, model = runtime.engine, runtime.model
+    events = []
+
+    class Device(str):
+        @property
+        def type(self):
+            return self.split(":", 1)[0]
+
+        @property
+        def index(self):
+            return int(self.split(":", 1)[1]) if ":" in self else None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class Tensor:
+        def __init__(self, device="cuda:0", *, name="fused", dtype="unchanged-fp16", frames=200):
+            self.device, self.name, self.dtype, self.frames = Device(device), name, dtype, frames
+            self.shape = (frames,)
+
+        def to(self, device):
+            events.append(("tensor", self.name, device, self.dtype))
+            return Tensor(device, name=self.name, dtype=self.dtype, frames=self.frames)
+
+        def size(self, dimension):
+            return self.frames
+
+        def detach(self):
+            return self
+
+    def movable(module, name, dtype):
+        module.device, module.dtype = Device("cuda:0"), dtype
+        module.training = False
+        module.parameters = lambda recurse=True: iter(())
+
+        def move(device):
+            events.append((name, device, module.dtype))
+            module.device = Device(device)
+            if name == "synthesis":
+                model.device = Device(device)
+            return module
+
+        module.to = move
+        return module
+
+    model.device = Device("cuda:0")
+    model.to = lambda device: pytest.fail("Component routing must not move the entire model")
+    movable(model.llm, "synthesis", "unchanged-fp16")
+    movable(model.audio_tokenizer, "codec", "unchanged-fp32")
+    model.audio_heads = movable(types.SimpleNamespace(), "heads", "unchanged-fp16")
+    model.llm.layers = [types.SimpleNamespace(
+        self_attn=types.SimpleNamespace(_fi_w_qkv=Tensor()),
+        mlp=types.SimpleNamespace(_fi_w_gate_up=Tensor()))]
+    model.codebook_layer_offsets = Tensor(name="buffer", dtype="unchanged-int64")
+    model.named_children = lambda: iter((
+        ("llm", model.llm), ("audio_heads", model.audio_heads),
+        ("audio_tokenizer", model.audio_tokenizer),
+    ))
+    model.named_buffers = lambda recurse=False: iter((("codebook_layer_offsets", model.codebook_layer_offsets),))
+    model.named_parameters = lambda recurse=False: iter(())
+    model.config = types.SimpleNamespace(llm_config=types.SimpleNamespace(
+        num_attention_heads=16, num_key_value_heads=8, head_dim=128))
+    model._fi_enable_cuda_graph, model._fi_graph_cache, model._fi_runner = False, {}, object()
+    pipeline_model = movable(types.SimpleNamespace(_cache=object()), "whisper", "unchanged-fp16")
+    model._asr_pipe = types.SimpleNamespace(model=pipeline_model, device=Device("cuda:0"))
+    for prompt in engine._prompts.values():
+        prompt.ref_audio_tokens = Tensor(name="prompt", dtype="unchanged-int64")
+    original_prompt = model.create_voice_clone_prompt
+
+    def make_prompt(**options):
+        prompt = original_prompt(**options)
+        prompt.ref_audio_tokens = Tensor(model.audio_tokenizer.device, name="prompt",
+                                         dtype="unchanged-int64", frames=prompt.ref_audio_tokens.size(-1))
+        return prompt
+
+    model.create_voice_clone_prompt = make_prompt
+    native = types.ModuleType("omnivoice.models.omnivoice_flashinfer")
+    native._CTX = dict(wrapper=object(), pos_ids=Tensor(), doc_slots=object())
+
+    def runner(*args):
+        events.append(("runner", *args))
+        return object()
+
+    native.PackedAttnRunner = runner
+    monkeypatch.setitem(sys.modules, native.__name__, native)
+
+    def move_fused_weights(model, destination, **options):
+        events.append(("fused", destination))
+        for layer in model.llm.layers:
+            for owner, name in ((layer.self_attn, "_fi_w_qkv"), (layer.mlp, "_fi_w_gate_up")):
+                setattr(owner, name, getattr(owner, name).to(destination))
+
+    monkeypatch.setattr("flashinfer_backend.move_fused_weights", move_fused_weights, raising=False)
+    engine.device, engine.admin_idle_cpu_offload = "cuda:0", True
+    engine._admin_gpu_components = {"synthesis", "codec", "asr"}
+    engine._asr_loaded = True
+    engine._active_acceleration = "flashinfer"
+    engine._torch.device = Device
+    engine._torch.cuda.synchronize = lambda device: events.append(("sync", device))
+    engine._torch.cuda.empty_cache = lambda: events.append(("empty_cache",))
+    return engine, model, native, events
+
+
+def test_admin_roundtrip_moves_plain_weights_whisper_and_prompts_without_changing_dtype(runtime, monkeypatch):
+    engine, model, native, events = parking_runtime(runtime, monkeypatch)
+    with engine._lock:
+        engine._park_admin_model()
+        assert engine._admin_residency == "cpu" and engine._ready
+        assert model.device == "cpu" and model._fi_runner is None
+        assert all(value is None for value in native._CTX.values())
+        assert model._asr_pipe.model._cache is None
+        assert all(prompt.ref_audio_tokens.device == "cpu" for prompt in engine._prompts.values())
+        assert not engine._admin_gpu_components
+        with engine._cuda_cache_session("speech"):
+            engine._ensure_admin_components("synthesis", "codec")
+            assert engine._admin_residency == "gpu" and model._fi_runner is not None
+            assert engine._admin_gpu_components == {"synthesis", "codec"}
+            assert model._asr_pipe.model.device == "cpu"
+        assert engine._admin_residency == "cpu"
+    assert [("synthesis", "cpu", "unchanged-fp16"),
+            ("synthesis", "cuda:0", "unchanged-fp16"),
+            ("synthesis", "cpu", "unchanged-fp16")] == [
+        event for event in events if event[0] == "synthesis"]
+    assert ("runner", 16, 8, 128, "cuda:0") in events
+    assert [event[1] for event in events if event[0] == "whisper"] == ["cpu"]
+    assert all(event[3] == "unchanged-fp16" for event in events if event[:2] == ("tensor", "fused"))
+    assert all(event[2] == "unchanged-fp32" for event in events if event[0] == "codec")
+
+
+@pytest.mark.parametrize("component, moved", [("codec", "codec"), ("asr", "whisper")])
+def test_admin_component_restore_does_not_move_unrelated_models(runtime, monkeypatch, component, moved):
+    engine, model, native, events = parking_runtime(runtime, monkeypatch)
+    with engine._lock:
+        engine._park_admin_model()
+        events.clear()
+        with engine._cuda_cache_session("clone_voice" if component == "codec" else "transcribe"):
+            engine._ensure_admin_components(component)
+            assert engine._admin_gpu_components == {component}
+            assert model.device == "cpu" and model._fi_runner is None
+            assert all(value is None for value in native._CTX.values())
+        assert not engine._admin_gpu_components and engine._admin_residency == "cpu"
+    assert [event[1] for event in events if event[0] == moved] == ["cuda:0", "cpu"]
+    assert not any(event[0] in {"synthesis", "heads", "fused", "runner"} for event in events)
+    other = "whisper" if component == "codec" else "codec"
+    assert not any(event[0] == other for event in events)
+
+
+def test_full_synthesis_restores_missing_components_after_asr_only_restore(runtime, monkeypatch):
+    engine, model, _, events = parking_runtime(runtime, monkeypatch)
+    with engine._lock:
+        engine._park_admin_model()
+        events.clear()
+        with engine._cuda_cache_session("clone_speech"):
+            engine._ensure_admin_components("asr")
+            assert engine._admin_gpu_components == {"asr"} and model.device == "cpu"
+            engine._ensure_admin_components("synthesis", "codec")
+            assert engine._admin_gpu_components == {"synthesis", "codec", "asr"}
+            assert model.device == "cuda:0" and model.audio_tokenizer.device == "cuda:0"
+            assert model._fi_runner is not None
+            before = list(events)
+            engine._ensure_admin_components("asr", "synthesis", "codec")
+            assert events == before
+        assert not engine._admin_gpu_components
+        assert model._asr_pipe.device == "cpu" and model.audio_tokenizer.device == "cpu"
+
+
+@pytest.mark.parametrize("operation", ["transcribe", "clone_voice", "speech"])
+def test_admin_session_does_not_restore_components_before_they_are_needed(runtime, monkeypatch, operation):
+    engine, model, _, events = parking_runtime(runtime, monkeypatch)
+    with engine._lock:
+        engine._park_admin_model()
+        events.clear()
+        with engine._cuda_cache_session(operation):
+            assert model.device == "cpu" and not engine._admin_gpu_components
+    assert not events
+
+
+def test_short_clone_with_explicit_transcript_restores_only_codec(runtime, monkeypatch):
+    engine, model, _, events = parking_runtime(runtime, monkeypatch)
+    with engine._lock:
+        engine._park_admin_model()
+    events.clear()
+    profile = engine.execute("clone_voice", {"name": "Codec routing", "gender": "female",
+        "reference_language": "uz", "ref_text": "Known reference words.", "audio": wav_bytes()})
+    assert profile["id"].startswith("clone_") and engine._admin_residency == "cpu"
+    assert [event[1] for event in events if event[0] == "codec"] == ["cuda:0", "cpu"]
+    assert not any(event[0] in {"synthesis", "heads", "whisper", "fused", "runner"} for event in events)
+    assert model.device == "cpu" and model._fi_runner is None
+
+
+def test_transcription_restores_only_whisper_and_parks_it_again(runtime, monkeypatch):
+    engine, model, _, events = parking_runtime(runtime, monkeypatch)
+    with engine._lock:
+        engine._park_admin_model()
+    for _ in range(2):
+        events.clear()
+        result = engine.execute("transcribe", {"audio": wav_bytes()})
+        assert result["text"] == model.transcript and engine._admin_residency == "cpu"
+        assert [event[1] for event in events if event[0] == "whisper"] == ["cuda:0", "cpu"]
+        assert not any(event[0] in {"synthesis", "heads", "codec", "fused", "runner"} for event in events)
+        assert model._asr_pipe.device == "cpu" and model._fi_runner is None
+
+
+@pytest.mark.parametrize("reference", ["automatic", "long_audio", "long_transcript"])
+def test_clone_restores_whisper_only_when_reference_preparation_requires_it(runtime, monkeypatch, reference):
+    engine, model, _, events = parking_runtime(runtime, monkeypatch)
+    with engine._lock:
+        engine._park_admin_model()
+    events.clear()
+    payload = {"name": "Automatic routing", "gender": "female", "reference_language": "uz",
+               "audio": wav_bytes(seconds=21 if reference == "long_audio" else 4)}
+    if reference != "automatic":
+        payload["ref_text"] = "x" * 2049 if reference == "long_transcript" else "Known reference words."
+    profile = engine.execute("clone_voice", payload)
+    assert profile["id"].startswith("clone_") and engine._admin_residency == "cpu"
+    for component in ("codec", "whisper"):
+        assert [event[1] for event in events if event[0] == component] == ["cuda:0", "cpu"]
+    assert not any(event[0] in {"synthesis", "heads", "fused", "runner"} for event in events)
+    assert model.device == "cpu" and not engine._admin_gpu_components
+
+
+def test_generation_restores_synthesis_and_codec_without_loaded_whisper(runtime, monkeypatch):
+    engine, model, _, events = parking_runtime(runtime, monkeypatch)
+    with engine._lock:
+        engine._park_admin_model()
+    events.clear()
+    result = engine.execute("speech", {"text": "Salom.", "voice": "female_1", "seed": 1234})
+    assert result[:4] == b"RIFF" and engine._admin_residency == "cpu"
+    for component in ("synthesis", "codec"):
+        assert [event[1] for event in events if event[0] == component] == ["cuda:0", "cpu"]
+    assert not any(event[0] == "whisper" for event in events)
+    assert model._asr_pipe.device == "cpu" and model._fi_runner is None
+
+
+@pytest.mark.parametrize("operation", ["voice_sample", "delete_voice"])
+def test_cpu_only_admin_operations_do_not_restore_gpu(runtime, monkeypatch, operation):
+    engine, model, _, events = parking_runtime(runtime, monkeypatch)
+    with engine._lock:
+        engine._park_admin_model()
+        events.clear()
+        with engine._cuda_cache_session(operation):
+            assert model.device == "cpu"
+    assert not events
+
+
+def test_partial_resume_fails_closed_and_never_attempts_another_inference(runtime, monkeypatch):
+    engine, model, _, _ = parking_runtime(runtime, monkeypatch)
+    with engine._lock:
+        engine._park_admin_model()
+    model.llm.to = lambda device: (_ for _ in ()).throw(RuntimeError("Failed copy"))
+    with pytest.raises(RuntimeError, match="device migration failed"):
+        engine.execute("speech", {"text": "Salom.", "voice": "female_1"})
+    assert engine.fatal_error and not engine._ready and engine._admin_residency == "failed"
+    model.llm.to = lambda device: pytest.fail("Retried partially moved model")
+    with pytest.raises(RuntimeError, match="requires a restart"):
+        engine.execute("speech", {"text": "Salom.", "voice": "female_1"})
+
+
+def test_cleanup_failure_preserves_original_operation_exception_and_fails_closed(runtime, monkeypatch):
+    engine, model, _, _ = parking_runtime(runtime, monkeypatch)
+    original = ValueError("Original invalid input")
+    model.llm.to = lambda device: (_ for _ in ()).throw(RuntimeError("Failed cleanup"))
+    with engine._lock, pytest.raises(ValueError) as caught:
+        with engine._cuda_cache_session("clone_voice"):
+            raise original
+    assert caught.value is original
+    assert engine.fatal_error and not engine._ready
+
+
+def test_parking_failure_after_success_closes_readiness_instead_of_returning_success(runtime, monkeypatch):
+    engine, model, _, _ = parking_runtime(runtime, monkeypatch)
+    model.llm.to = lambda device: (_ for _ in ()).throw(RuntimeError("Failed parking"))
+    completed = []
+    with engine._lock, pytest.raises(RuntimeError, match="device migration failed"):
+        with engine._cuda_cache_session("clone_voice"):
+            completed.append(True)
+    assert completed and engine.fatal_error and not engine._ready
+
+
+def test_initial_cpu_parking_finishes_before_engine_becomes_ready(runtime, monkeypatch):
+    engine = OmniVoiceEngine(**{**runtime.settings, "device": "cuda:0", "admin_idle_cpu_offload": True})
+    parked = []
+
+    def park():
+        assert not engine._ready and engine._lock._is_owned()
+        parked.append(True)
+        engine._admin_residency = "cpu"
+
+    monkeypatch.setattr(engine, "_park_admin_model", park)
+    engine.load()
+    assert parked and engine._ready and engine._admin_residency == "cpu"
+
+
+def test_cpu_parking_is_rejected_for_private_or_graph_owners(runtime):
+    for options in ({"profile_writer": False}, {"flashinfer_graphs": True},
+                    {"acceleration": "tensorrt", "tensorrt_plan": "p", "tensorrt_manifest": "m"}):
+        with pytest.raises(ValueError, match="exclusive administrative"):
+            OmniVoiceEngine(**runtime.settings, admin_idle_cpu_offload=True, **options)
+
+
+def cpu_master_engine(tmp_path, torch):
+    engine = OmniVoiceEngine(model_id="test", model_revision="fixed", cache_dir=tmp_path / "cache",
+                            voices_dir=tmp_path / "voices", device="cpu", auto_download_models=False)
+    engine._torch = torch
+    return engine
+
+
+def test_admin_cpu_masters_reuse_storage_and_preserve_parameter_identity_without_restoring_buffers(tmp_path):
+    torch = pytest.importorskip("torch")
+    engine = cpu_master_engine(tmp_path, torch)
+    module = torch.nn.Sequential(torch.nn.Linear(3, 2, dtype=torch.float64),
+                                 torch.nn.Linear(2, 1, dtype=torch.float16)).eval()
+    module.register_buffer("mutable_state", torch.zeros(2))
+    extra = torch.nn.Parameter(torch.tensor([3.0, 4.0]), requires_grad=False)
+    parameters = (*module.parameters(), extra)
+    identities = tuple(id(parameter) for parameter in parameters)
+    values = tuple(parameter.detach().clone() for parameter in parameters)
+    dtypes = tuple(parameter.dtype for parameter in parameters)
+    engine._remember_admin_parameters("synthesis", (module,), extra_parameters=(extra,))
+    pointers = tuple(parameter.data_ptr() for parameter in parameters)
+    assert engine._restore_admin_parameters("missing", (module,)) is False
+    for cycle in range(2):
+        with torch.no_grad():
+            # Distinct CPU storage simulates an activated device copy without CUDA.
+            for parameter in parameters:
+                parameter.data = parameter.detach().clone()
+            module.mutable_state.add_(1)
+        assert all(parameter.data_ptr() != pointer for parameter, pointer in zip(parameters, pointers))
+        assert engine._restore_admin_parameters("synthesis", (module,), extra_parameters=(extra,)) is True
+        assert tuple(id(parameter) for parameter in parameters) == identities
+        assert tuple(parameter.data_ptr() for parameter in parameters) == pointers
+        assert tuple(parameter.dtype for parameter in parameters) == dtypes
+        assert all(torch.equal(parameter, value) for parameter, value in zip(parameters, values))
+        assert torch.equal(module.mutable_state, torch.full((2,), cycle + 1.0))
+        engine._remember_admin_parameters("synthesis", (module,), extra_parameters=(extra,))
+
+
+@pytest.mark.parametrize("change", ["replacement", "shape", "dtype"])
+def test_admin_cpu_masters_reject_stale_parameters(tmp_path, change):
+    torch = pytest.importorskip("torch")
+    engine = cpu_master_engine(tmp_path, torch)
+    module = torch.nn.Linear(3, 2).eval()
+    engine._remember_admin_parameters("codec", (module,))
+    if change == "replacement":
+        module.weight = torch.nn.Parameter(module.weight.detach().clone())
+    elif change == "shape":
+        module.weight.data = module.weight.detach().reshape(3, 2)
+    else:
+        module.weight.data = module.weight.detach().to(torch.float64)
+    with pytest.raises(RuntimeError):
+        engine._restore_admin_parameters("codec", (module,))
+
+
+@pytest.mark.parametrize("operation", ["remember", "restore"])
+def test_admin_cpu_masters_reject_training_modules(tmp_path, operation):
+    torch = pytest.importorskip("torch")
+    engine = cpu_master_engine(tmp_path, torch)
+    module = torch.nn.Linear(3, 2).eval()
+    if operation == "restore":
+        engine._remember_admin_parameters("asr", (module,))
+    module.train()
+    with pytest.raises(RuntimeError):
+        getattr(engine, f"_{operation}_admin_parameters")("asr", (module,))
 
 
 def test_baseline_does_not_import_or_initialize_accelerator(runtime, monkeypatch):

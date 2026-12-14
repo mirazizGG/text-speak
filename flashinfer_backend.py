@@ -18,6 +18,130 @@ class FlashInferGraphError(RuntimeError):
     """The worker must be replaced before any further inference."""
 
 
+def _fused_weight_plan(model, torch, *, shared_only=False):
+    """Validate every native fusion before its caller changes any tensor."""
+    def storage_key(tensor):
+        return tensor.device, tensor.untyped_storage().data_ptr()
+
+    if model.training:
+        raise RuntimeError("FlashInfer weight sharing requires an eval-only model.")
+    plan, fusions, target_ids, fused_keys = [], [], set(), set()
+    with torch.inference_mode():
+        for layer in model.llm.layers:
+            for owner, fused_name, names in (
+                (layer.self_attn, "_fi_w_qkv", ("q_proj", "k_proj", "v_proj")),
+                (layer.mlp, "_fi_w_gate_up", ("gate_proj", "up_proj")),
+            ):
+                fused = getattr(owner, fused_name, None)
+                if (not isinstance(fused, torch.Tensor) or isinstance(fused, torch.nn.Parameter)
+                        or fused.ndim != 2 or min(fused.shape) <= 0
+                        or fused.layout != torch.strided or not fused.is_contiguous()
+                        or not fused.is_floating_point() or fused.requires_grad
+                        or fused.grad_fn is not None):
+                    raise RuntimeError("Invalid native FlashInfer fused weights.")
+                fused_key = storage_key(fused)
+                if fused_key in fused_keys:
+                    raise RuntimeError("Native FlashInfer fused weights share storage.")
+                fused_keys.add(fused_key)
+                entries = []
+                fusions.append((owner, fused_name, entries))
+                offset = 0
+                for name in names:
+                    parameter = getattr(getattr(owner, name, None), "weight", None)
+                    if (not isinstance(parameter, torch.nn.Parameter) or parameter.ndim != 2
+                            or parameter.layout != torch.strided or not parameter.is_contiguous()
+                            or parameter.dtype != fused.dtype or parameter.device != fused.device
+                            or parameter.shape[1] != fused.shape[1]
+                            or offset + parameter.shape[0] > fused.shape[0]):
+                        raise RuntimeError("Projection weights differ from native FlashInfer fusion.")
+                    if id(parameter) in target_ids:
+                        raise RuntimeError("Tied projection parameters cannot share fused weights.")
+                    target_ids.add(id(parameter))
+                    view = fused.narrow(0, offset, parameter.shape[0])
+                    offset += parameter.shape[0]
+                    shared = (storage_key(parameter) == fused_key
+                              and parameter.storage_offset() == view.storage_offset()
+                              and parameter.stride() == view.stride())
+                    if shared_only and not shared:
+                        raise RuntimeError("Move requires exact native FlashInfer projection views.")
+                    if not shared and not torch.equal(parameter, view):
+                        raise RuntimeError("Projection values differ from native FlashInfer fusion.")
+                    entry = (parameter, view, shared)
+                    plan.append(entry)
+                    entries.append(entry)
+                if offset != fused.shape[0]:
+                    raise RuntimeError("Native FlashInfer fused weights have unexpected rows.")
+        if not plan:
+            raise RuntimeError("Native FlashInfer fused weights are missing.")
+        owners, occurrences = {}, Counter()
+        for _, parameter in model.named_parameters(remove_duplicate=False):
+            owners.setdefault(storage_key(parameter), set()).add(id(parameter))
+            occurrences[id(parameter)] += 1
+        shared_ids = {id(parameter) for parameter, _, shared in plan if shared}
+        for parameter, _, shared in plan:
+            storage = parameter.untyped_storage()
+            tied = owners.get(storage_key(parameter), set()) - {id(parameter)}
+            if (occurrences[id(parameter)] != 1 or (tied - shared_ids if shared else tied)
+                    or (not shared and (storage_key(parameter) in fused_keys
+                        or storage.nbytes() != parameter.numel() * parameter.element_size()))):
+                raise RuntimeError("Tied projection storage cannot share fused weights.")
+        return plan, fusions
+
+
+def share_fused_weights(model, *, torch_module=None):
+    """Share native FlashInfer weights; return newly released duplicate bytes.
+
+    Call after native fusion on an eval-only model, before serving requests.
+    Parameters keep their identities and the existing fused tensors stay intact.
+    No training, weight updates or checkpoint loading is supported. A device
+    migration must also move the plain fused tensors and rebind these views
+    before inference, as the administrative owner does; Module.to() alone
+    does not move native fused tensors. Keep each tensor's original dtype.
+    """
+    if torch_module is None:
+        import torch as torch_module
+    with torch_module.inference_mode():
+        plan, _ = _fused_weight_plan(model, torch_module)
+        released = 0
+        for parameter, view, shared in plan:
+            if not shared:
+                released += parameter.numel() * parameter.element_size()
+                parameter.data = view
+        return released
+
+
+def move_fused_weights(model, destination, *, torch_module=None):
+    """Copy each shared native fusion once; return newly copied fused bytes.
+
+    Requires an exclusive eval-only owner with disabled, empty CUDA graphs.
+    Original Parameter identities and per-tensor dtypes are preserved. The caller
+    must subsequently move the remaining registered modules and rebuild native
+    runtime state before inference; these projection moves then become no-ops.
+    A failed migration must close the owner instead of serving partial residency.
+    """
+    if torch_module is None:
+        import torch as torch_module
+    destination = torch_module.device(destination)
+    if (getattr(model, "_fi_enable_cuda_graph", True)
+            or getattr(model, "_fi_graph_cache", None) != {}
+            or getattr(model, "_fi_graph_buckets", None) is not None):
+        raise RuntimeError("Cannot move native FlashInfer weights with CUDA graphs.")
+    with torch_module.inference_mode():
+        _, fusions = _fused_weight_plan(model, torch_module, shared_only=True)
+        copied = 0
+        for owner, name, entries in fusions:
+            source = getattr(owner, name)
+            moved = source.to(destination)
+            if moved is not source:
+                copied += source.numel() * source.element_size()
+            setattr(owner, name, moved)
+            offset = 0
+            for parameter, _, _ in entries:
+                parameter.data = moved.narrow(0, offset, parameter.shape[0])
+                offset += parameter.shape[0]
+        return copied
+
+
 class _GraphCache(OrderedDict):
     def __init__(self, owner):
         super().__init__()
@@ -166,7 +290,7 @@ class FlashInferGraphBackend:
             }
 
 
-def install(model, *, max_entries=8, max_bytes=768 * _MIB,
+def install(model, *, max_entries=2, max_bytes=768 * _MIB,
             max_packed_length=2048, min_free_bytes=4096 * _MIB,
             torch_module=None, native_module=None):
     """Install once on the pinned sampler; import has no CUDA side effects.

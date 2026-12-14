@@ -1,7 +1,7 @@
 name: text-speak
 services:
   api:
-    image: text-speak:quality-speed-20261107-093515
+    image: text-speak:codec-memory-20261117
     pull_policy: never
     container_name: text-speak
     restart: unless-stopped
@@ -14,7 +14,7 @@ services:
       TTS_ASR_MODEL_PATH: /models/whisper
       TTS_DEVICE: cuda:0
       TTS_JOBS_DIR: /data/jobs
-      TTS_PARALLEL_WORKERS: ${TTS_PARALLEL_WORKERS:-2}
+      TTS_PARALLEL_WORKERS: ${TTS_PARALLEL_WORKERS:-1}
       TTS_MAX_TEXT_CHARS: ${TTS_MAX_TEXT_CHARS:-0}
       TTS_MAX_BODY_BYTES: ${TTS_MAX_BODY_BYTES:-0}
       TTS_MAX_AUDIO_BYTES: ${TTS_MAX_AUDIO_BYTES:-0}

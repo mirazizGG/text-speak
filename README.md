@@ -503,7 +503,7 @@ Path("speech.wav").write_bytes(response.content)
 ## Serverda boshqarish
 
 Loyiha: `C:\text-speak`; Docker Compose loyihasi/konteyner: `text-speak`.
-Image: `text-speak:quality-speed-20261107-093515`; xizmat: `api`; port: 8070; serverdagi 0-GPU.
+Image: `text-speak:admin-speed-20261117-093551`; xizmat: `api`; port: 8070; serverdagi 0-GPU.
 Bitta Uvicorn worker; model/profillarni boshqaruvchi asosiy jarayon va
 `spawn` orqali alohida speech jarayonlari. Profillar, SQLite navbat va audiolar:
 `text-speak-data` named volume (`/data/voices`, `/data/jobs`).
@@ -539,12 +539,27 @@ o'zgaruvchisini aniq bering. Oddiy backendga qaytish uchun `.env` ga
 
 FlashInfer 32 ta generatsiya qadamini va saqlangan ovoz promptlarini ishlatadi;
 tezlashtirish uchun standart qadamlar soni kamaytirilmaydi. Asl shaklga mos CUDA
-graflar har ishchida ko'pi bilan 8 ta, 768 MiB taxminiy kesh hisobi bilan saqlanadi;
+graflar har ishchida ko'pi bilan 2 ta, 768 MiB taxminiy kesh hisobi bilan saqlanadi;
 bu butun jarayon xotirasi yoki capture cho'qqisiga qattiq limit emas. Mos kelmagan
 shakl/xotira holati generatsiyadan oldin odatiy FlashInferga o'tadi. Speech har bir alohida jarayonda bajariladi; profil/ASR
 operatsiyalari faol speech ishlari tugashini kutib, alohida bajariladi.
 Har ishning berilgan `seed` qiymati boshqa speech jarayonidagi ish bilan aralashmaydi;
 bu turli qurilma yoki backendlar orasida bitma-bit bir xil WAV va'dasi emas.
+
+`TTS_ADMIN_IDLE_CPU_OFFLOAD=1` standart holat: profil/transkripsiya egasining
+modeli va Whisper kutishda CPU RAM'da turadi. Klon profiliga faqat audio codec,
+transkripsiyaga faqat Whisper, generatsiyaga asosiy model va codec yuklanadi.
+Whisper zarur bo'lgandagina faollashadi, jumladan uzun yozuvni tayyorlashda.
+O'zgarmas parametrlarning mavjud CPU saqlovi qayta ishlatiladi; har ishda
+ularni GPU'dan yana nusxalash kerak emas. Bufferlar odatdagidek ko'chiriladi.
+FP16/FP32 turlari va generatsiya qadamlari saqlanadi. Whisper speech workeri
+ishga tushgach, HTTP tayyorlikdan oldin tayyorlanadi va yana CPU'ga o'tadi;
+birinchi transkripsiyaga model/import yuklashini kutish qo'shilmaydi.
+
+Serverda `TTS_PARALLEL_WORKERS=1` saqlangan: oddiy speech workeri GPU'da turadi.
+Bu rejim VRAM o'rniga server RAM ishlatadi. `TTS_ADMIN_IDLE_CPU_OFFLOAD=0`
+egani GPU'da doimiy saqlaydi. Qurilma ko'chirish xatosida tayyorlik yopiladi;
+qisman ko'chgan model qayta ishlatilmaydi.
 
 Ixtiyoriy TensorRT backend `TTS_ACCELERATION=tensorrt`, `TTS_TENSORRT_PLAN` va
 `TTS_TENSORRT_MANIFEST` bilan yoqiladi. Buning uchun TensorRT o'rnatilgan alohida
@@ -559,10 +574,10 @@ almashtiriladi va navbatdagi ishlar davom etadi. Profil yaratish va transkripsiy
 egasi FlashInferda ishlaydi. `.env` ichida `TTS_ACCELERATION=flashinfer` qilib,
 `docker compose up -d --no-build api` bajarish shu image ichidagi FlashInferga qaytaradi.
 
-Compose standart `TTS_PARALLEL_WORKERS=2`, `TTS_JOBS_DIR=/data/jobs` va
+Compose standart `TTS_PARALLEL_WORKERS=1`, `TTS_JOBS_DIR=/data/jobs` va
 `TTS_JOB_RETENTION_SECONDS=0` ni beradi. Asosiy model va speech jarayonlari
 birgalikda xotira egallaydi; 16 GiB konteyner RAM limiti va GPU 0 saqlanadi.
-Startup RAM/GPU zaxirasini tekshiradi va talab qilingan 2 o'rinni 1 taga kamaytirishi
+Startup RAM/GPU zaxirasini tekshiradi va ko'proq ishchi sozlanganda ularning sonini kamaytirishi
 mumkin. Haqiqiy server sinovisiz 2/3 ta parallel ish sig'ishi yoki ma'lum tezlik
 kafolatlanmaydi. Joriy o'rinlar sonini `/v1/audio/jobs` dan tekshiring;
 ko'proq HTTP so'rovini qabul qilish uchun Uvicorn'dagi eski 32 ulanish cheklovi olib tashlangan.
@@ -578,6 +593,76 @@ hamda `offline/wheels` ichida versiya va SHA256 bilan biriktirilgan. Yig'ish pay
 PyTorch yoki CUDA runtime almashtirilmaydi.
 
 ## Tekshiruv holati
+
+2026-11-17, klonlash/transkripsiya tezligi: faqat kerakli komponentlar GPU'ga
+ko'chiriladi, birlashtirilgan vaznlar bir marta yuklanadi, o'zgarmas CPU parametr
+saqlovi qayta ishlatiladi. Whisper startup'da tayyorlanib CPU'da kutadi. 1 worker
+bilan bir xil 8.2 soniyalik audio va serverdagi juft sinov medianlari:
+
+| Operatsiya | Avval | Yangi |
+|---|---|---|
+| Tayyor transkriptli profil, 2 marta | 1.76 s | 0.28 s |
+| Avtomatik transkriptli profil, 2 marta | 2.21 s | 0.96 s |
+| Transkripsiya, 3 marta | 2.35 s | 0.96 s |
+| Bir martalik klonlash, 3 marta | 2.22 s | 0.84 s |
+
+Transkripsiyalarning birinchi eski chaqirig'i modelni yuklash bilan 12.02 s
+olgan, yangi tayyor xizmatdagi birinchi chaqiriq 0.96 s bo'lgan. Bu yuklama
+startup tayyorligiga ko'chirilgan; barcha yozuvlar uchun vaqt kafolati emas.
+3 transkript, 5 klon (shu jumladan 20 soniyadan uzun reference) va 3 bir martalik
+klonning matn/WAV natijalari eski versiyaga teng. Saqlangan ovozdagi oddiy speech
+medianlari 0.355/0.352 s. 50 navbatdagi va 6 alohida WAV ham eski baseline'ga teng.
+
+663 Python testi o'tdi, 1 skip. Alohida sinovdagi faol RAM cho'qqisi 8.34/16 GiB,
+OOM hodisasi yo'q. ASR tayyorlangandan keyin worker majburan to'xtatilib,
+3 ish yo'qotilmasdan 1 worker bilan tiklandi. Production'da 10 WAV, ikki ASR va
+ikki avtomatik klon sikli, avvalgi natija hamda 14 ovozning 42 fayli tekshirildi.
+Bir xil cache holati va 1 workerda GPU 0 jami sarfi 7549 → 7547 MiB
+(taxminan 7.4 GiB), konteyner RAM'i 8.4/16 GiB. GPU 0'ni Speak-Text ham ishlatadi.
+Dalillar: `verification/memory-optimization/admin-speed-api-comparison.json`,
+`admin-speed-http-comparison.json`, `admin-speed-production-check.json`,
+`admin-speed-recovery.json` va `admin-speed-deployment.json`.
+
+2026-11-17, qo'shimcha optimallashtirish: boshqaruvchi model CPU'ga ko'chiriladi
+va har speech ishchisida eng oxirgi ikki graf saqlanadi. Whisper ham yuklangan
+alohida GPU sinovida boshqaruvchi faol CUDA xotirasi 3636.8 MiB'dan 9.1 MiB'ga
+tushdi; ikki ko'chirish siklida tensor turlari, WAV, klon tokenlari va transkript
+teng qoldi. Haqiqiy API klonlash yo'li uchun inferensiya rejimi ham tekshirildi.
+
+635 ta Python testi o'tdi, 1 ta skip. Nomzodning 50 ish va 6 alohida speech
+WAV'i saqlangan eski baseline bilan teng; 30 soniyalik davomiylik va navbatma-navbat
+uch xil shakldagi 5 qo'shimcha holat, shuningdek bir martalik klonlash ham teng.
+Yakuniy 50 ish 55.49 soniya oldi; baseline boshqa vaqtda o'lchangan, shu sabab
+bu parallel tezlikning nazoratli solishtiruvi emas. Nomzodda va production'da
+ikki martadan transkripsiya/avtomatik klonlash/ishlatish/o'chirish o'tdi, har
+boshqaruv ishidan keyin model CPU'da ekanligi tasdiqlandi. Production'dagi
+10 WAV, oldingi natija va 14 profilning 42 fayli saqlandi.
+
+Rollout oldidagi GPU 0 jami sarfi 15721 MiB, keyingi sinovlardan so'ng 11235 MiB
+(15.35 → 10.97 GiB) bo'ldi. Bu GPU'ni Speak-Text ham ishlatadi. Text-Speak
+konteyner RAM'i Whisper yuklangach 11.82/16 GiB bo'ldi. Dalillar:
+`verification/memory-optimization/parking-http-comparison.json`,
+`parking-production-check.json`, `parking-probe.jsonl`, `parking-long-shapes.json`
+va `parking-deployment.json`.
+
+2026-11-17: FlashInfer birlashtirgan Q/K/V va gate/up vaznlarining eski
+parametrlari shu vaznlarga umumiy xotira orqali ulanadi. FP16 qiymatlar va
+generatsiya o'zgarmaydi; har modelda 560 MiB, asosiy jarayon va ikki speech
+ishchisida jami 1.64 GiB takroriy faol xotira olib tashlandi. Model ishni
+muvaffaqiyatli tugatgach, kamida 512 MiB ishlatilmayotgan CUDA allocator keshi
+bo'lsa, u bo'shatiladi; faol model va CUDA graflari saqlanadi. Qurilma, dtype,
+32 qadam va ikki parallel worker saqlanadi.
+
+617 ta Python testi o'tdi, 1 ta skip. Alohida konteynerda 50 ta navbatdagi
+va 6 ta alohida generatsiya eski versiya bilan baytma-bayt teng WAV berdi;
+yangi profil yaratish, ishlatish va o'chirish ham o'tdi. 50 ish uchun server
+vaqti 62.13 → 63.20 soniya bo'ldi; boshqa Speak-Text sinovlari bir vaqtda
+ishlagani sababli bu tezlik yoki butun GPU xotirasi uchun izolyatsiyalangan
+o'lchov emas. Production'da yana 10 WAV solishtirildi, 14 ovoz profilining
+42 fayli va oldingi natijalarni yuklash saqlandi. Dalillar:
+`verification/memory-optimization/http-comparison.json`, `production-check.json`
+va `deployment.json`. Production image avvalgi image ustiga faqat xotira
+o'zgarishini qo'shadi; boshqa xizmatlar uning rolloutiga kiritilmagan.
 
 2026-11-07: 578 ta Python testi (1 ta skip), 20 ta frontend testi o'tdi.
 Haqiqiy GPU'da 19 ta eager holatga nisbatan 37 ta graf/fallback/qayta-capture

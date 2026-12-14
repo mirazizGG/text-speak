@@ -67,6 +67,22 @@ class JobService:
         self._speech_turn = False
 
     @property
+    def ready(self):
+        return self._ready and not getattr(self.engine, "fatal_error", False)
+
+    @ready.setter
+    def ready(self, value):
+        self._ready = value
+
+    @property
+    def failed(self):
+        return self._failed or getattr(self.engine, "fatal_error", False)
+
+    @failed.setter
+    def failed(self, value):
+        self._failed = value
+
+    @property
     def busy(self):
         return bool(self._active) or self._admin_active
 
@@ -253,6 +269,9 @@ class JobService:
             await self.cleanup_if_due()
             if self.backend.slots < 1:
                 raise RuntimeError("Speech backend has no available slots")
+            warmup = getattr(self.engine, "warmup_administrative_asr", None)
+            if callable(warmup) and not self._stopping:
+                await asyncio.get_running_loop().run_in_executor(self.admin_worker.executor, warmup)
             self.ready = not self._stopping
             while not self._stopping:
                 self._wake.clear()

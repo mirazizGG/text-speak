@@ -109,7 +109,7 @@ class ProcessSpeechBackend:
     requires_snapshots = True
     handles_timeout = True
 
-    def __init__(self, engine_config, jobs_root, slots=2, execution_timeout=0):
+    def __init__(self, engine_config, jobs_root, slots=2, execution_timeout=0, parent_engine=None):
         if not 1 <= slots <= 8:
             raise ValueError("Speech process count must be between 1 and 8")
         self.config = dict(engine_config)
@@ -117,6 +117,7 @@ class ProcessSpeechBackend:
         self.requested_slots = slots
         self.slots = slots
         self.execution_timeout = execution_timeout
+        self.parent_engine = parent_engine
         self.capacity_reason = None
         self.worker_pids = []
         self._pool = None
@@ -141,7 +142,11 @@ class ProcessSpeechBackend:
                 pass
             if limit != "max":
                 per_worker = 4.5 if self.config.get("acceleration") == "tensorrt" else 3.25
-                host_slots = max(0, (int(limit) - used - 4 * _GIB) // int(per_worker * _GIB))
+                # The reserve includes the owner's formerly lazy Whisper. Once
+                # its CPU masters are resident, cgroup usage already counts it.
+                resident_asr = max(0, min(2 * _GIB, int(getattr(self.parent_engine, "resident_cpu_asr_bytes", 0))))
+                reserve = 4 * _GIB - resident_asr
+                host_slots = max(0, (int(limit) - used - reserve) // int(per_worker * _GIB))
                 effective = min(effective, host_slots)
                 if host_slots < self.requested_slots:
                     reasons.append("container memory reserve")

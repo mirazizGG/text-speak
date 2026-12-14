@@ -7,6 +7,7 @@ from contextlib import contextmanager, nullcontext
 from collections import OrderedDict
 from dataclasses import asdict, fields
 import copy
+from importlib import metadata
 import importlib.util
 import io
 import json
@@ -92,6 +93,7 @@ class OmniVoiceEngine:
         flashinfer_graphs: bool = False,
         tensorrt_plan: str | Path | None = None,
         tensorrt_manifest: str | Path | None = None,
+        admin_idle_cpu_offload: bool = False,
         profile_writer: bool = True,
         auto_download_models: bool = True,
     ):
@@ -101,6 +103,10 @@ class OmniVoiceEngine:
             raise ValueError("num_steps must be between 1 and 64.")
         if acceleration not in ("none", "flashinfer", "tensorrt"):
             raise ValueError("acceleration must be none, flashinfer or tensorrt.")
+        if not isinstance(admin_idle_cpu_offload, bool):
+            raise ValueError("admin_idle_cpu_offload must be a boolean.")
+        if admin_idle_cpu_offload and (not profile_writer or flashinfer_graphs or acceleration == "tensorrt"):
+            raise ValueError("CPU offload requires the exclusive administrative model without CUDA graphs or TensorRT.")
         if not isinstance(flashinfer_graphs, bool):
             raise ValueError("flashinfer_graphs must be a boolean.")
         if not isinstance(auto_download_models, bool):
@@ -115,6 +121,12 @@ class OmniVoiceEngine:
         self.num_steps = num_steps
         self.acceleration = acceleration
         self.flashinfer_graphs = flashinfer_graphs
+        self.admin_idle_cpu_offload = admin_idle_cpu_offload
+        self._admin_gpu_components = {"synthesis", "codec"} if device.startswith("cuda") else set()
+        self._admin_residency = "gpu" if self._admin_gpu_components else "cpu"
+        self._admin_cpu_parameters = {}
+        self._admin_cpu_fused = ()
+        self.fatal_error = False
         self.tensorrt_plan = Path(tensorrt_plan) if tensorrt_plan else None
         self.tensorrt_manifest = Path(tensorrt_manifest) if tensorrt_manifest else None
         self._trt_backend = None
@@ -215,6 +227,7 @@ class OmniVoiceEngine:
                 attn_implementation="sdpa",
             )
             self._model.eval()
+            self._offload_unused_worker_codec()
             self.sample_rate = int(self._model.sampling_rate)
             if not 8000 <= self.sample_rate <= 192000:
                 raise RuntimeError("The model returned an invalid sample rate.")
@@ -234,9 +247,266 @@ class OmniVoiceEngine:
             if self._profile_writer:
                 self._load_custom_profiles()
             self._configure_acceleration()
+            self._park_admin_model()
+            self._trim_cuda_cache()
             self._ready = True
             logger.info("OmniVoice ready with %d languages, %d voices and %s acceleration",
                         len(self.languages), len(self.voices), self._active_acceleration)
+
+    def _offload_unused_worker_codec(self):
+        """Keep the pinned codec's unused training heads off worker GPUs.
+
+        Transformers 5.14.1 constructs these two modules but never calls them
+        from HiggsAudioV2TokenizerModel.encode/decode/forward. Keep their
+        original dtype and values in RAM; every operational codec module stays
+        on its configured device. Administrative component parking is separate.
+        """
+        if self._profile_writer or not self.device.startswith("cuda"):
+            return 0
+        from transformers.models.higgs_audio_v2_tokenizer.modeling_higgs_audio_v2_tokenizer import (
+            HiggsAudioV2TokenizerModel, SemanticDecoder,
+        )
+
+        codec = self._model.audio_tokenizer
+        modules = (getattr(codec, "decoder_semantic", None), getattr(codec, "fc1", None))
+        if (metadata.version("transformers") != "5.14.1"
+                or type(codec) is not HiggsAudioV2TokenizerModel
+                or codec.config.model_type != "higgs_audio_v2_tokenizer"
+                or type(modules[0]) is not SemanticDecoder
+                or type(modules[1]) is not self._torch.nn.Linear
+                or codec.training):
+            raise RuntimeError("Unused codec offload requires the pinned Transformers 5.14.1 Higgs codec.")
+        relocated = sum(tensor.numel() * tensor.element_size()
+                        for module in modules
+                        for tensor in (*module.parameters(), *module.buffers())
+                        if tensor.device.type == "cuda")
+        for module in modules:
+            module.to("cpu")
+        if any(tensor.device.type != "cpu" for module in modules
+               for tensor in (*module.parameters(), *module.buffers())):
+            raise RuntimeError("Unused codec modules could not be moved to CPU.")
+        logger.info("Moved %.1f MiB of unused worker codec modules to CPU", relocated / 2**20)
+        return relocated
+
+    def _trim_cuda_cache(self):
+        """Return large unused allocator blocks without discarding live graphs.
+
+        The caller owns the engine lock and has finished all model work. Keep
+        small scratch allocations cached; large completed jobs must not retain
+        their whole peak allocation while another service shares this GPU.
+        """
+        if not self.device.startswith("cuda"):
+            return
+        cuda = self._torch.cuda
+        unused = cuda.memory_reserved(self.device) - cuda.memory_allocated(self.device)
+        if unused >= 512 * 1024 * 1024:
+            with cuda.device(self.device):
+                cuda.empty_cache()
+
+    @staticmethod
+    def _admin_parameters(modules, extra_parameters=()):
+        parameters, seen = [], set()
+        for module in modules:
+            if getattr(module, "training", False):
+                raise RuntimeError("Administrative CPU masters require immutable eval-only weights.")
+            for parameter in module.parameters():
+                if id(parameter) not in seen:
+                    seen.add(id(parameter))
+                    parameters.append(parameter)
+        for parameter in extra_parameters:
+            if id(parameter) not in seen:
+                seen.add(id(parameter))
+                parameters.append(parameter)
+        return parameters
+
+    def _remember_admin_parameters(self, component, modules, extra_parameters=()):
+        """Keep existing CPU storage, not another copy of immutable weights.
+
+        Only parameters are cached. Buffers may change during inference and
+        continue to move normally. Training and weight replacement require a
+        fresh engine; no model-weight update API is supported by this service.
+        """
+        if component in self._admin_cpu_parameters:
+            return
+        parameters = self._admin_parameters(modules, extra_parameters)
+        if any(parameter.device.type != "cpu" for parameter in parameters):
+            raise RuntimeError("Administrative parameter masters must remain on CPU.")
+        self._admin_cpu_parameters[component] = tuple((parameter, parameter.detach()) for parameter in parameters)
+
+    @property
+    def resident_cpu_asr_bytes(self):
+        """ASR storage already included in cgroup usage, not future reserve."""
+        storages = {}
+        for _, master in self._admin_cpu_parameters.get("asr", ()):
+            if master.device.type == "cpu":
+                storage = master.untyped_storage()
+                storages[storage.data_ptr()] = storage.nbytes()
+        return sum(storages.values())
+
+    def _restore_admin_parameters(self, component, modules, extra_parameters=()):
+        parameters = self._admin_parameters(modules, extra_parameters)
+        cached = self._admin_cpu_parameters.get(component)
+        if cached is None:
+            return False
+        if (len(parameters) != len(cached) or any(parameter is not saved
+                or parameter.shape != master.shape or parameter.dtype != master.dtype
+                or master.device.type != "cpu"
+                for parameter, (saved, master) in zip(parameters, cached))):
+            raise RuntimeError("Administrative parameter master no longer matches this model.")
+        for parameter, (_, master) in zip(parameters, cached):
+            parameter.data = master
+        return True
+
+    def _move_admin_model(self, destination, components=None):
+        """Move only needed owner components, including native fused tensors.
+
+        Speech workers never call this. Device-only copies retain every tensor's
+        original dtype; the codec and language model need not use the same dtype.
+        A partial migration is fatal because mixed residency cannot serve work.
+        """
+        target = "cpu" if destination == "cpu" else "gpu"
+        if self.fatal_error:
+            raise RuntimeError("Administrative model requires a restart.")
+        requested = (set(self._admin_gpu_components) if target == "cpu" else {"synthesis", "codec"}) if components is None else set(components)
+        if requested - {"synthesis", "codec", "asr"}:
+            raise ValueError("Unknown administrative model component.")
+        moving = requested & self._admin_gpu_components if target == "cpu" else requested - self._admin_gpu_components
+        if not moving:
+            return
+        try:
+            model, torch = self._model, self._torch
+            native = None
+            if "synthesis" in moving and self._active_acceleration == "flashinfer":
+                from omnivoice.models import omnivoice_flashinfer as native
+
+                if (self._flashinfer_backend is not None or self._trt_backend is not None
+                        or model._fi_enable_cuda_graph or model._fi_graph_cache):
+                    raise RuntimeError("Cannot migrate an administrative CUDA graph owner.")
+            with torch.inference_mode():
+                torch.cuda.synchronize(self.device)
+                if native is not None:
+                    native._CTX.clear()
+                    native._CTX.update(wrapper=None, pos_ids=None, doc_slots=None)
+                    model._fi_runner = None
+                if "synthesis" in moving:
+                    modules = tuple(module for name, module in model.named_children() if name != "audio_tokenizer")
+                    extra = tuple(parameter for _, parameter in model.named_parameters(recurse=False))
+                    restored = target == "cpu" and self._restore_admin_parameters("synthesis", modules, extra)
+                    if restored and native is not None:
+                        if not self._admin_cpu_fused:
+                            raise RuntimeError("Administrative fused CPU masters are unavailable.")
+                        for owner, name, master in self._admin_cpu_fused:
+                            current = getattr(owner, name)
+                            if master.device.type != "cpu" or master.dtype != current.dtype or master.shape != current.shape:
+                                raise RuntimeError("Administrative fused CPU master no longer matches.")
+                        del current
+                        for owner, name, master in self._admin_cpu_fused:
+                            setattr(owner, name, master)
+                if native is not None:
+                    from flashinfer_backend import move_fused_weights
+
+                    # Move each fused allocation once, then rebind projection
+                    # views before Module.to sees them already on destination.
+                    move_fused_weights(model, destination, torch_module=torch)
+                if "synthesis" in moving:
+                    for module in modules:
+                        module.to(destination)
+                    for _, parameter in model.named_parameters(recurse=False):
+                        parameter.data = parameter.data.to(destination)
+                    for name, buffer in model.named_buffers(recurse=False):
+                        setattr(model, name, buffer.to(destination))
+                    buffer = None
+                    if target == "cpu":
+                        self._remember_admin_parameters("synthesis", modules, extra)
+                        if native is not None and not self._admin_cpu_fused:
+                            self._admin_cpu_fused = tuple((owner, name, getattr(owner, name).detach())
+                                for layer in model.llm.layers
+                                for owner, name in ((layer.self_attn, "_fi_w_qkv"), (layer.mlp, "_fi_w_gate_up")))
+                    if native is not None and target == "gpu":
+                        config = model.config.llm_config
+                        model._fi_runner = native.PackedAttnRunner(
+                            config.num_attention_heads, config.num_key_value_heads,
+                            config.head_dim, model.device,
+                        )
+                if "codec" in moving:
+                    if target == "cpu":
+                        self._restore_admin_parameters("codec", (model.audio_tokenizer,))
+                    model.audio_tokenizer.to(destination)
+                    if target == "cpu":
+                        self._remember_admin_parameters("codec", (model.audio_tokenizer,))
+                if "asr" in moving:
+                    pipeline = getattr(model, "_asr_pipe", None)
+                    if pipeline is None:
+                        raise RuntimeError("The administrative ASR model is unavailable.")
+                    # Generation may keep a static KV cache outside registered
+                    # buffers. Each independent transcription rebuilds it.
+                    if hasattr(pipeline.model, "_cache"):
+                        pipeline.model._cache = None
+                    if target == "cpu":
+                        self._restore_admin_parameters("asr", (pipeline.model,))
+                    pipeline.model.to(destination)
+                    pipeline.device = torch.device(destination)
+                    if target == "cpu":
+                        self._remember_admin_parameters("asr", (pipeline.model,))
+                for prompt in (*self._prompts.values(), *self._pinned_prompts.values()):
+                    prompt.ref_audio_tokens = prompt.ref_audio_tokens.to("cpu")
+            if target == "cpu":
+                self._admin_gpu_components.difference_update(moving)
+            else:
+                self._admin_gpu_components.update(moving)
+            self._admin_residency = "gpu" if self._admin_gpu_components else "cpu"
+            self.capabilities["administrative_model_residency"] = self._admin_residency
+            if target == "cpu":
+                with torch.cuda.device(self.device):
+                    torch.cuda.empty_cache()
+        except Exception as exc:
+            self.fatal_error = True
+            self._ready = False
+            self._admin_residency = "failed"
+            raise RuntimeError("Administrative model device migration failed; restart the service.") from exc
+
+    def _ensure_admin_components(self, *components):
+        if self.admin_idle_cpu_offload and self.device.startswith("cuda") and self._ready:
+            self._move_admin_model(self.device, components)
+
+    def warmup_administrative_asr(self):
+        """Warm once before HTTP readiness; keep the same FP16 GPU ASR path.
+
+        Run after speech workers reserve their slots. The resulting model is
+        parked in RAM, so the first user request avoids disk/import warmup.
+        """
+        if self.admin_idle_cpu_offload and self.device.startswith("cuda") and self._asr_available():
+            self.execute("transcribe", {"audio": self._samples["female_1"]})
+            self.capabilities["asr_warmup_complete"] = True
+
+    def _park_admin_model(self):
+        if self.admin_idle_cpu_offload and self.device.startswith("cuda"):
+            self._move_admin_model("cpu")
+
+    @contextmanager
+    def _cuda_cache_session(self, operation):
+        if self.fatal_error:
+            raise RuntimeError("Administrative model requires a restart.")
+        managed = self.admin_idle_cpu_offload and self.device.startswith("cuda") and self._ready
+        try:
+            # Native generate() has its own inference guard, but voice-prompt
+            # encoding does not. Migrated inference tensors must never enter an
+            # autograd-enabled codec forward; gradients are not used by the API.
+            with self._torch.inference_mode() if self._ready else nullcontext():
+                yield
+        except BaseException:
+            if managed and not self.fatal_error:
+                try:
+                    self._park_admin_model()
+                except Exception:
+                    # Preserve the original operation failure. Residency failure
+                    # still closes readiness and admission through fatal_error.
+                    logger.error("Administrative model could not return to CPU", exc_info=False)
+            raise
+        else:
+            if managed:
+                self._park_admin_model()
+            self._trim_cuda_cache()
 
     def _configure_acceleration(self):
         self.capabilities["inference_acceleration"] = "none"
@@ -265,6 +535,10 @@ class OmniVoiceEngine:
             # The optional controller bounds exact-shape native graph storage.
             with self._torch.inference_mode():
                 apply_flashinfer(self._model, enable_cuda_graph=False)
+                from flashinfer_backend import share_fused_weights
+
+                shared = share_fused_weights(self._model, torch_module=self._torch)
+                logger.info("Shared %.1f MiB of duplicate FlashInfer weights", shared / 2**20)
                 if self.acceleration == "flashinfer" and self.flashinfer_graphs:
                     from flashinfer_backend import install
 
@@ -468,7 +742,7 @@ class OmniVoiceEngine:
 
     def execute(self, operation: str, payload: dict) -> bytes | dict:
         """Run an inference operation; paths and saved tensors remain server-only."""
-        with self._lock:
+        with self._lock, self._cuda_cache_session(operation):
             if not self._ready:
                 raise RuntimeError("OmniVoice is not loaded.")
             if not isinstance(payload, dict):
@@ -669,6 +943,7 @@ class OmniVoiceEngine:
         return arguments, seed
 
     def _generate(self, arguments, seed=None):
+        self._ensure_admin_components("synthesis", "codec")
         try:
             self._preflight(arguments)
         except _SegmentBudgetError:
@@ -956,6 +1231,7 @@ class OmniVoiceEngine:
                 raise RuntimeError("The local transcription model could not be loaded.") from exc
             self._asr_loaded = True
             self.capabilities["asr_loaded"] = True
+        self._ensure_admin_components("asr")
         pipeline = getattr(self._model, "_asr_pipe", None)
         asr_config = getattr(getattr(pipeline, "model", None), "generation_config", None)
         language_ids = getattr(asr_config, "lang_to_id", {})
@@ -1027,6 +1303,7 @@ class OmniVoiceEngine:
         return audio, transcript, info
 
     def _make_prompt(self, audio, rate, text, preprocess=True):
+        self._ensure_admin_components("codec")
         text = self._speech_text(text)
         tokenizer = self._model.audio_tokenizer.config
         hop = getattr(tokenizer, "hop_length", round(self.sample_rate / tokenizer.frame_rate))

@@ -200,6 +200,38 @@ def wait_ready(client):
     wait_until(lambda: client.get("/readyz").status_code == 200)
 
 
+def test_fatal_parent_residency_failure_closes_http_readiness_and_admission():
+    engine = FakeEngine()
+    with TestClient(make_app(engine)) as client:
+        wait_ready(client)
+        engine.fatal_error = True
+        response = client.get("/readyz")
+        assert response.status_code == 503 and response.json()["status"] == "failed"
+        assert client.post("/v1/audio/jobs", json={"items": [VALID_REQUEST]}, headers=HEADERS).status_code == 503
+        assert not engine.calls
+
+
+def test_asr_warmup_finishes_before_http_readiness_and_job_admission():
+    engine = FakeEngine()
+    started, release = threading.Event(), threading.Event()
+
+    def warmup():
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError("Test warmup was not released")
+
+    engine.warmup_administrative_asr = warmup
+    with TestClient(make_app(engine)) as client:
+        try:
+            assert started.wait(2)
+            assert client.get("/readyz").status_code == 503
+            assert client.post("/v1/audio/jobs", json={"items": [VALID_REQUEST]}, headers=HEADERS).status_code == 503
+            assert not engine.calls
+        finally:
+            release.set()
+        wait_ready(client)
+
+
 @pytest.fixture
 def service():
     engine = FakeEngine()

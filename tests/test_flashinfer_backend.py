@@ -1,10 +1,10 @@
-"""Controller lifecycle tests without Torch, a GPU, or model downloads."""
+"""Controller tests use fakes; optional weight-sharing tests use CPU Torch."""
 
 from types import SimpleNamespace
 
 import pytest
 
-from flashinfer_backend import FlashInferGraphError, install
+from flashinfer_backend import FlashInferGraphError, install, move_fused_weights, share_fused_weights
 
 MIB = 1024 * 1024
 
@@ -225,3 +225,232 @@ def test_eviction_synchronization_failure_poisoning_restores_methods():
     assert "_prepare_inference_inputs" not in model.__dict__
     assert model._fi_enable_cuda_graph is False
     assert backend.describe()["captures"] == 1
+
+
+def test_default_cache_keeps_two_recent_shapes_and_releases_older_graphs():
+    cuda = FakeCUDA()
+    context = {"wrapper": None, "pos_ids": None, "doc_slots": None}
+    model = FakeModel(cuda, context)
+    native = SimpleNamespace(_CTX=context, _generate_iterative_packed=FakeModel._generate_iterative)
+    backend = install(model, torch_module=SimpleNamespace(cuda=cuda), native_module=native)
+    run(model, 20)
+    run(model, 30)
+    run(model, 20)  # Keep this hot shape while a third shape arrives.
+    run(model, 40)
+    assert list(backend.cache) == [(20, 10), (40, 10)]
+    assert backend.describe()["evictions"] == 1
+    assert backend.describe()["hits"] == 1
+    assert cuda.events.count("reset") == 1
+
+
+@pytest.fixture
+def fused_model():
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Module()
+    model._fi_enable_cuda_graph = False
+    model._fi_graph_cache = {}
+    model._fi_graph_buckets = None
+    model.llm = torch.nn.Module()
+    model.llm.layers = torch.nn.ModuleList()
+    for _ in range(2):
+        layer = torch.nn.Module()
+        layer.self_attn, layer.mlp = torch.nn.Module(), torch.nn.Module()
+        for name, rows in (("q_proj", 4), ("k_proj", 2), ("v_proj", 2)):
+            setattr(layer.self_attn, name, torch.nn.Linear(3, rows, bias=False, dtype=torch.float16))
+        for name in ("gate_proj", "up_proj"):
+            setattr(layer.mlp, name, torch.nn.Linear(3, 5, bias=False, dtype=torch.float16))
+        with torch.inference_mode():
+            layer.self_attn._fi_w_qkv = torch.cat(
+                [getattr(layer.self_attn, name).weight for name in ("q_proj", "k_proj", "v_proj")])
+            layer.mlp._fi_w_gate_up = torch.cat([layer.mlp.gate_proj.weight, layer.mlp.up_proj.weight])
+        model.llm.layers.append(layer)
+    return torch, model.eval()
+
+
+def test_weight_sharing_preserves_values_parameters_fused_pointers_and_is_idempotent(fused_model):
+    torch, model = fused_model
+    parameters = list(model.parameters())
+    identities = [id(parameter) for parameter in parameters]
+    snapshots = [parameter.detach().clone() for parameter in parameters]
+    fused = [tensor for layer in model.llm.layers
+             for tensor in (layer.self_attn._fi_w_qkv, layer.mlp._fi_w_gate_up)]
+    pointers = [tensor.data_ptr() for tensor in fused]
+    inputs = torch.tensor([[0.25, -0.5, 0.75]], dtype=torch.float16)
+    with torch.inference_mode():
+        outputs = [torch.nn.functional.linear(inputs, tensor).clone() for tensor in fused]
+    expected = sum(parameter.numel() * parameter.element_size() for parameter in parameters)
+
+    assert share_fused_weights(model, torch_module=torch) == expected
+    assert [id(parameter) for parameter in model.parameters()] == identities
+    assert [tensor.data_ptr() for tensor in fused] == pointers
+    assert all(torch.equal(parameter, snapshot) for parameter, snapshot in zip(parameters, snapshots))
+    with torch.inference_mode():
+        assert all(torch.equal(torch.nn.functional.linear(inputs, tensor), output)
+                   for tensor, output in zip(fused, outputs))
+    for layer in model.llm.layers:
+        for owner, tensor, names in (
+            (layer.self_attn, layer.self_attn._fi_w_qkv, ("q_proj", "k_proj", "v_proj")),
+            (layer.mlp, layer.mlp._fi_w_gate_up, ("gate_proj", "up_proj")),
+        ):
+            offset = 0
+            for name in names:
+                parameter = getattr(owner, name).weight
+                assert parameter.untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
+                assert parameter.storage_offset() == offset * tensor.shape[1]
+                assert parameter.is_contiguous()
+                offset += parameter.shape[0]
+    assert share_fused_weights(model, torch_module=torch) == 0
+
+
+@pytest.mark.parametrize("invalid", ["missing", "values", "dtype", "device", "layout", "rows",
+                                     "tied_parameter", "tied_storage", "external_tie"])
+def test_invalid_last_fusion_fails_before_any_parameter_is_rebound(fused_model, invalid):
+    torch, model = fused_model
+    owner = model.llm.layers[-1].mlp
+    if invalid == "missing":
+        del owner._fi_w_gate_up
+    elif invalid == "values":
+        with torch.inference_mode():
+            owner._fi_w_gate_up[-1, -1] += 1
+    elif invalid == "dtype":
+        owner._fi_w_gate_up = owner._fi_w_gate_up.float()
+    elif invalid == "device":
+        owner._fi_w_gate_up = owner._fi_w_gate_up.to("meta")
+    elif invalid == "layout":
+        owner._fi_w_gate_up = owner._fi_w_gate_up.t().contiguous().t()
+    elif invalid == "rows":
+        owner._fi_w_gate_up = torch.cat([owner._fi_w_gate_up, owner._fi_w_gate_up[:1]])
+    elif invalid in {"tied_parameter", "tied_storage"}:
+        owner.up_proj.weight = (owner.gate_proj.weight if invalid == "tied_parameter"
+                                else torch.nn.Parameter(owner.gate_proj.weight.detach()))
+        with torch.inference_mode():
+            owner._fi_w_gate_up = torch.cat([owner.gate_proj.weight, owner.up_proj.weight])
+    else:
+        model.another_weight = owner.gate_proj.weight
+    parameters = list(model.parameters())
+    pointers = [parameter.data_ptr() for parameter in parameters]
+
+    with pytest.raises(RuntimeError):
+        share_fused_weights(model, torch_module=torch)
+    assert [parameter.data_ptr() for parameter in parameters] == pointers
+
+
+def test_weight_sharing_rejects_training_model(fused_model):
+    torch, model = fused_model
+    with pytest.raises(RuntimeError, match="eval-only"):
+        share_fused_weights(model.train(), torch_module=torch)
+
+
+def test_shared_views_need_no_tensor_equality_or_same_device_copy(fused_model, monkeypatch):
+    torch, model = fused_model
+    share_fused_weights(model, torch_module=torch)
+    pointers = [parameter.data_ptr() for parameter in model.parameters()]
+    monkeypatch.setattr(torch, "equal", lambda *args: pytest.fail("Exact aliases need no value comparison"))
+    assert share_fused_weights(model, torch_module=torch) == 0
+    assert move_fused_weights(model, "cpu", torch_module=torch) == 0
+    assert [parameter.data_ptr() for parameter in model.parameters()] == pointers
+
+
+def test_fused_moves_copy_once_then_registered_moves_keep_aliases_and_dtypes(fused_model, monkeypatch):
+    torch, model = fused_model
+    # Keep mixed dtypes, as in the real FP16 LLM / FP32 codec model.
+    mlp = model.llm.layers[-1].mlp
+    mlp.to(dtype=torch.float32)
+    mlp._fi_w_gate_up = mlp._fi_w_gate_up.float()
+    model.other = torch.nn.Linear(3, 2, bias=False, dtype=torch.float32).eval()
+    share_fused_weights(model, torch_module=torch)
+    parameters = list(model.parameters())
+    identities = [id(parameter) for parameter in parameters]
+    dtypes = [parameter.dtype for parameter in parameters]
+    snapshots = [parameter.detach().clone() for parameter in parameters]
+    original_to, original_equal = torch.Tensor.to, torch.equal
+    copies, fused_ids = [], set()
+
+    def copy_fused(tensor, destination, *args, **kwargs):
+        if id(tensor) in fused_ids:
+            # CPU-only tests emulate transport with a real dtype-preserving copy.
+            assert torch.device(destination) == torch.device("cpu")
+            copies.append(tensor.numel() * tensor.element_size())
+            return tensor.clone()
+        return original_to(tensor, destination, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", copy_fused)
+    monkeypatch.setattr(torch, "equal", lambda *args: pytest.fail("Moving aliases needs no value comparison"))
+    for _ in range(2):
+        groups = [(owner, name) for layer in model.llm.layers for owner, name in (
+            (layer.self_attn, "_fi_w_qkv"), (layer.mlp, "_fi_w_gate_up"))]
+        fused_ids = {id(getattr(owner, name)) for owner, name in groups}
+        pointers = [getattr(owner, name).data_ptr() for owner, name in groups]
+        expected = sum(getattr(owner, name).numel() * getattr(owner, name).element_size()
+                       for owner, name in groups)
+        copies.clear()
+        assert move_fused_weights(model, "cpu", torch_module=torch) == expected
+        assert len(copies) == len(groups) and sum(copies) == expected
+        assert all(getattr(owner, name).data_ptr() != pointer
+                   for (owner, name), pointer in zip(groups, pointers))
+        projection_pointers = [parameter.data_ptr() for parameter in parameters]
+        with torch.inference_mode():
+            model.to("cpu")
+        assert [parameter.data_ptr() for parameter in parameters] == projection_pointers
+        assert [id(parameter) for parameter in model.parameters()] == identities
+        assert [parameter.dtype for parameter in parameters] == dtypes
+        assert all(original_equal(parameter, snapshot) for parameter, snapshot in zip(parameters, snapshots))
+        for layer in model.llm.layers:
+            for owner, name, names in (
+                (layer.self_attn, "_fi_w_qkv", ("q_proj", "k_proj", "v_proj")),
+                (layer.mlp, "_fi_w_gate_up", ("gate_proj", "up_proj")),
+            ):
+                fused = getattr(owner, name)
+                offset = 0
+                for projection in names:
+                    parameter = getattr(owner, projection).weight
+                    assert parameter.untyped_storage().data_ptr() == fused.untyped_storage().data_ptr()
+                    assert parameter.storage_offset() == offset * fused.shape[1]
+                    offset += parameter.shape[0]
+
+
+@pytest.mark.parametrize("invalid", ["unshared", "wrong_offset", "graph", "cache", "buckets"])
+def test_fused_move_rejects_invalid_last_source_before_any_copy_or_mutation(fused_model, monkeypatch, invalid):
+    torch, model = fused_model
+    share_fused_weights(model, torch_module=torch)
+    mlp = model.llm.layers[-1].mlp
+    with torch.inference_mode():
+        if invalid == "unshared":
+            mlp.up_proj.weight.data = mlp.up_proj.weight.clone()
+        elif invalid == "wrong_offset":
+            mlp.up_proj.weight.data = mlp._fi_w_gate_up[:5]
+        elif invalid == "graph":
+            model._fi_enable_cuda_graph = True
+        elif invalid == "cache":
+            model._fi_graph_cache = {"captured": object()}
+        else:
+            model._fi_graph_buckets = [1]
+    pointers = [parameter.data_ptr() for parameter in model.parameters()]
+    monkeypatch.setattr(torch.Tensor, "to", lambda *args, **kwargs: pytest.fail("Validation must precede copies"))
+    monkeypatch.setattr(torch, "equal", lambda *args: pytest.fail("Source aliases need structural validation"))
+    with pytest.raises(RuntimeError):
+        move_fused_weights(model, "cpu", torch_module=torch)
+    assert [parameter.data_ptr() for parameter in model.parameters()] == pointers
+
+
+def test_clone_execution_after_migration_never_builds_an_autograd_graph(tmp_path):
+    torch = pytest.importorskip("torch")
+    from engine import OmniVoiceEngine
+
+    model = torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Linear(4, 2)).eval()
+    data = torch.ones(1, 3)
+    engine = OmniVoiceEngine(model_id="test", model_revision="fixed", cache_dir=tmp_path,
+        voices_dir=tmp_path, device="cpu", auto_download_models=False)
+    engine._torch, engine._model, engine._ready = torch, model, True
+    engine._clone_voice = lambda payload: model(data)
+    expected = engine.execute("clone_voice", {})
+    for _ in range(2):
+        # Device migration creates inference parameters without changing values.
+        with torch.inference_mode():
+            model._apply(lambda tensor: tensor.clone())
+        assert next(model.parameters()).is_inference()
+        with pytest.raises(RuntimeError, match="Inference tensors cannot be saved"):
+            model(data)
+        assert not torch.is_inference_mode_enabled()
+        actual = engine.execute("clone_voice", {})
+        assert torch.equal(actual, expected) and not actual.requires_grad

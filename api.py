@@ -424,7 +424,11 @@ def create_app(settings: Settings | None = None, engine=None):
         )
         # Profile creation/transcription stays on its validated parent backend;
         # private speech processes own the optional TensorRT execution contexts.
-        admin_config = {**engine_config, "flashinfer_graphs": False}
+        offload_setting = os.environ.get("TTS_ADMIN_IDLE_CPU_OFFLOAD", "1")
+        if offload_setting not in {"0", "1"}:
+            raise ValueError("TTS_ADMIN_IDLE_CPU_OFFLOAD must be 0 or 1")
+        admin_config = {**engine_config, "flashinfer_graphs": False,
+                        "admin_idle_cpu_offload": offload_setting == "1"}
         if engine_config["acceleration"] == "tensorrt":
             admin_config["acceleration"] = "flashinfer"
         engine = OmniVoiceEngine(**admin_config)
@@ -440,7 +444,7 @@ def create_app(settings: Settings | None = None, engine=None):
     admin_worker = SpeechWorker(engine, settings)
     backend = (LocalSpeechBackend(engine, admin_worker.executor, jobs_root) if injected_engine else
                ProcessSpeechBackend(engine_config, jobs_root, slots=settings.parallel_workers,
-                                    execution_timeout=settings.request_timeout))
+                                     execution_timeout=settings.request_timeout, parent_engine=engine))
     worker = JobService(engine, admin_worker, backend, store, request_timeout=settings.request_timeout)
 
     @asynccontextmanager

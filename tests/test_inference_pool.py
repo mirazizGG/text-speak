@@ -118,6 +118,23 @@ def test_insufficient_memory_never_starts_a_process(tmp_path, monkeypatch):
     assert backend._pool is None
 
 
+@pytest.mark.parametrize("used_gib,expected_slots", [(6, 2), (9, 1)])
+def test_resident_asr_is_not_reserved_again_when_recovering_workers(tmp_path, monkeypatch, used_gib, expected_slots):
+    original = Path.read_text
+
+    def read(path, *args, **kwargs):
+        values = {"/sys/fs/cgroup/memory.max": str(16 * 1024**3),
+                  "/sys/fs/cgroup/memory.current": str(used_gib * 1024**3),
+                  "/sys/fs/cgroup/memory.stat": "inactive_file 0"}
+        return values.get(path.as_posix(), "") if path.as_posix() in values else original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    parent = types.SimpleNamespace(resident_cpu_asr_bytes=int(1.5 * 1024**3))
+    backend = ProcessSpeechBackend({"device": "cpu"}, tmp_path, slots=2, parent_engine=parent)
+    backend._memory_budget()
+    assert backend.slots == expected_slots and backend.requested_slots == 2
+
+
 def test_execution_watchdog_consumes_failed_future_and_stops_owned_pool(tmp_path, monkeypatch):
     async def check():
         backend = ProcessSpeechBackend({"device": "cpu"}, tmp_path, execution_timeout=0.01)
